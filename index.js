@@ -69,6 +69,7 @@ app.use("/api/support", require("./routes/supportRoutes"));
 app.use("/api/business", require("./routes/businessRoutes"));
 app.use("/api/sample-requests", require("./routes/sampleRequestRoutes"));
 app.use("/api/invoice", require("./routes/invoiceRoutes"));
+app.use("/api/franchises", require("./routes/franchiseRoutes"));
 
 app.post("/api/upload", async (req, res) => {
   try {
