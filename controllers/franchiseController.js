@@ -1,39 +1,70 @@
 const db = require("../config/db");
-const SelfCommission = require("../services/commission/SelfCommission");
 const distributeParentChainCommission = require("../services/commission/ParentChainCommission");
+const {
+  recordPurchase: recordQualificationPurchase,
+} = require("../services/qualification/QualificationService");
+// Apne project ke actual mailer path se replace karein:
+const {
+  sendFranchisePosOrderEmail
+} = require("./email/placeOrderEmail");
 
 const parseFranchiseId = (value) => {
   const id = Number(value);
   return Number.isInteger(id) && id > 0 ? id : null;
 };
 
+// Helper to safely run a query and return default on error
+const safeQuery = async (query, params = [], defaultValue = null) => {
+  try {
+    const result = await db.query(query, params);
+    return { success: true, data: result.rows };
+  } catch (error) {
+    console.error("Dashboard query error:", error.message);
+    return { success: false, error: error.message, data: defaultValue };
+  }
+};
+
+const generatePosOrderId = () => {
+  const now = new Date();
+  const dateStr = now.toISOString().slice(2, 8).replace(/-/g, "");
+  const randomNum = Math.floor(Math.random() * 10000);
+  return `POS-${dateStr}-${randomNum.toString().padStart(4, "0")}`;
+};
+
 // Get customer addresses for POS order
 exports.getCustomerAddresses = async (req, res) => {
   try {
     const { customerId } = req.params;
-    
+
     if (!customerId || isNaN(parseInt(customerId))) {
-      return res.status(400).json({ success: false, message: "Valid customer ID is required" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Valid customer ID is required" });
     }
-    
+
     const customerIdInt = parseInt(customerId);
-    
-    // Verify customer exists and is active
+
+    // Verify customer exists and KYC approved (account activates on first purchase)
     const customerRes = await db.query(
-      `SELECT id FROM users WHERE id = $1 AND is_active = TRUE`,
+      `SELECT id FROM users WHERE id = $1 AND kyc_status = TRUE`,
       [customerIdInt],
     );
-    
+
     if (customerRes.rows.length === 0) {
-      return res.status(404).json({ success: false, message: "Customer not found or inactive" });
+      return res
+        .status(404)
+        .json({
+          success: false,
+          message: "Customer not found or KYC not approved",
+        });
     }
-    
+
     // Fetch addresses for this customer (user_id in e_user_addresses)
     const result = await db.query(
       `SELECT * FROM e_user_addresses WHERE user_id = $1 ORDER BY is_default DESC, created_at DESC`,
       [customerIdInt],
     );
-    
+
     res.json({ success: true, data: result.rows });
   } catch (error) {
     console.error("Get customer addresses error:", error.message);
@@ -50,7 +81,7 @@ exports.listFranchises = async (req, res) => {
     const countResult = await db.query(
       `SELECT COUNT(*) FROM franchise_profiles fp
        JOIN users u ON u.id = fp.user_id
-       WHERE u.is_active = true`
+       WHERE u.is_active = true`,
     );
     const total = parseInt(countResult.rows[0].count, 10);
 
@@ -62,7 +93,7 @@ exports.listFranchises = async (req, res) => {
        WHERE u.is_active = true
        ORDER BY fp.created_at DESC
        LIMIT $1 OFFSET $2`,
-      [limit, offset]
+      [limit, offset],
     );
 
     res.json({
@@ -75,11 +106,18 @@ exports.listFranchises = async (req, res) => {
     res.status(500).json({ success: false, message: "Server error" });
   }
 };
-exports.createFranchise = async (req, res) => res.status(501).json({ success: false, message: "Not implemented" });
+
+exports.createFranchise = async (req, res) =>
+  res.status(501).json({ success: false, message: "Not implemented" });
+
 exports.getFranchise = async (req, res) => {
   try {
     const id = parseFranchiseId(req.params.id);
-    if (!id) return res.status(400).json({ success: false, message: "Invalid franchise ID" });
+    if (!id) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid franchise ID" });
+    }
 
     const result = await db.query(
       `SELECT u.id, u.username, u.full_name, u.email, u.phone, u.whatsapp_no, u.address, u.district, u.city, u.state, u.pin,
@@ -92,11 +130,13 @@ exports.getFranchise = async (req, res) => {
        FROM franchise_profiles fp
        JOIN users u ON u.id = fp.user_id
        WHERE u.id = $1 AND u.is_active = true`,
-      [id]
+      [id],
     );
 
     if (result.rows.length === 0) {
-      return res.status(404).json({ success: false, message: "Franchise not found" });
+      return res
+        .status(404)
+        .json({ success: false, message: "Franchise not found" });
     }
 
     res.json({ success: true, data: result.rows[0] });
@@ -105,58 +145,38 @@ exports.getFranchise = async (req, res) => {
     res.status(500).json({ success: false, message: "Server error" });
   }
 };
+
 exports.updateFranchise = async (req, res) => {
   const client = await db.connect();
   try {
     const id = parseFranchiseId(req.params.id);
-    if (!id) return res.status(400).json({ success: false, message: "Invalid franchise ID" });
+    if (!id) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid franchise ID" });
+    }
 
-    const {
-      business_name,
-      full_name,
-      email,
-      phone,
-      whatsapp_no,
-      address,
-      district,
-      city,
-      state,
-      pin,
-      bank_name,
-      account_holder_name,
-      account_no,
-      ifsc_code,
-      branch,
-      gstin,
-      pan_no,
-      aadhaar_no,
-      dob,
-      gender,
-      is_active,
-      nominee_name,
-      nominee_relationship,
-      nominee_age,
-      nominee_contact,
-      nominee_aadhaar,
-    } = req.body;
+    const { business_name } = req.body;
 
     await client.query("BEGIN");
 
     // Check franchise exists
     const check = await client.query(
       `SELECT u.id FROM franchise_profiles fp JOIN users u ON u.id = fp.user_id WHERE u.id = $1`,
-      [id]
+      [id],
     );
     if (check.rows.length === 0) {
       await client.query("ROLLBACK");
-      return res.status(404).json({ success: false, message: "Franchise not found" });
+      return res
+        .status(404)
+        .json({ success: false, message: "Franchise not found" });
     }
 
     // Update franchise_profiles
     if (business_name !== undefined) {
       await client.query(
         `UPDATE franchise_profiles SET business_name = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
-        [business_name, id]
+        [business_name, id],
       );
     }
 
@@ -205,7 +225,7 @@ exports.updateFranchise = async (req, res) => {
       userValues.push(id);
       await client.query(
         `UPDATE users SET ${userFields.join(", ")} WHERE id = $${paramIndex}`,
-        userValues
+        userValues,
       );
     }
 
@@ -222,7 +242,7 @@ exports.updateFranchise = async (req, res) => {
        FROM franchise_profiles fp
        JOIN users u ON u.id = fp.user_id
        WHERE u.id = $1`,
-      [id]
+      [id],
     );
 
     res.json({ success: true, data: result.rows[0] });
@@ -234,14 +254,146 @@ exports.updateFranchise = async (req, res) => {
     client.release();
   }
 };
-exports.deactivateFranchise = async (req, res) => res.status(501).json({ success: false, message: "Not implemented" });
-exports.getCommissionSettings = async (req, res) => res.json({ success: true, data: { commission_percent: 0 } });
-exports.updateCommissionSettings = async (req, res) => res.status(501).json({ success: false, message: "Not implemented" });
-exports.getMyOrders = async (req, res) => res.json({ success: true, data: [] });
-exports.getMyOrderDetail = async (req, res) => res.status(501).json({ success: false, message: "Not implemented" });
-exports.getMySalesReport = async (req, res) => res.json({ success: true, data: {} });
-exports.getMyCommissionHistory = async (req, res) => res.json({ success: true, data: [] });
-exports.getMyWithdrawRequests = async (req, res) => res.json({ success: true, data: [] });
+
+exports.deactivateFranchise = async (req, res) =>
+  res.status(501).json({ success: false, message: "Not implemented" });
+
+exports.getCommissionSettings = async (req, res) =>
+  res.json({ success: true, data: { commission_percent: 0 } });
+
+exports.updateCommissionSettings = async (req, res) =>
+  res.status(501).json({ success: false, message: "Not implemented" });
+
+exports.getMyOrders = async (req, res) => {
+  try {
+    const franchiseUserId = req.user.id;
+    const { page = 1, limit = 20, status, search } = req.query;
+
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const params = [franchiseUserId];
+    let whereClause = `WHERE o.franchise_id = $1 AND o.order_for = 'franchise_pos'`;
+
+    if (status) {
+      params.push(status);
+      whereClause += ` AND o.order_status = $${params.length}`;
+    }
+
+    if (search) {
+      params.push(`%${search}%`);
+      whereClause += ` AND (o.order_id ILIKE $${params.length} OR o.distributor_id::text ILIKE $${params.length})`;
+    }
+
+    const ordersQuery = `
+      SELECT
+        o.id, o.order_id, o.distributor_id as customer_id, u.full_name as customer_name, u.phone as customer_phone,
+        o.sub_total, o.tax_amount, o.shipping_charges, o.total_amount, o.total_bv_points,
+        o.payment_method, o.payment_status, o.paid_amount, o.order_status,
+        o.created_at, o.updated_at,
+        (SELECT json_agg(json_build_object(
+          'product_name', oi.product_name,
+          'product_image', oi.product_image,
+          'variant_sku', oi.variant_sku,
+          'qty', oi.qty,
+          'unit_price', oi.unit_price,
+          'total_item_price', oi.total_item_price
+        )) FROM order_items oi WHERE oi.order_id = o.id) as items
+      FROM orders o
+      LEFT JOIN users u ON u.id = o.distributor_id
+      ${whereClause}
+      ORDER BY o.created_at DESC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `;
+
+    const orders = await db.query(ordersQuery, [
+      ...params,
+      parseInt(limit),
+      offset,
+    ]);
+
+    const countRes = await db.query(
+      `SELECT COUNT(*)::int FROM orders o ${whereClause}`,
+      params,
+    );
+
+    res.json({
+      success: true,
+      data: orders.rows,
+      pagination: {
+        page: parseInt(page),
+        limit: parseInt(limit),
+        total: countRes.rows[0].count,
+        pages: Math.ceil(countRes.rows[0].count / parseInt(limit)),
+      },
+    });
+  } catch (error) {
+    console.error("Get my orders error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+};
+
+exports.getMyOrderDetail = async (req, res) => {
+  try {
+    const franchiseUserId = req.user.id;
+    const { orderRef } = req.params;
+
+    if (!orderRef) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Order reference is required" });
+    }
+
+    const orderRes = await db.query(
+      `
+      SELECT
+        o.id, o.order_id, o.distributor_id as customer_id, u.full_name as customer_name, u.phone as customer_phone,
+        o.franchise_id, o.sub_total, o.tax_amount, o.shipping_charges, o.total_amount, o.total_bv_points,
+        o.shipping_address, o.payment_method, o.payment_status, o.paid_amount,
+        o.order_status, o.created_at, o.updated_at
+      FROM orders o
+      LEFT JOIN users u ON u.id = o.distributor_id
+      WHERE o.order_id = $1 AND o.franchise_id = $2 AND o.order_for = 'franchise_pos'
+      `,
+      [orderRef, franchiseUserId],
+    );
+
+    if (orderRes.rows.length === 0) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Order not found" });
+    }
+
+    const order = orderRes.rows[0];
+
+    const itemsRes = await db.query(
+      `
+      SELECT
+        oi.id, oi.product_id, oi.variant_id, oi.product_name, oi.product_image,
+        oi.variant_sku, oi.variant_details, oi.qty, oi.unit_price, oi.unit_bv_points,
+        oi.total_item_price, oi.total_item_bv
+      FROM order_items oi
+      WHERE oi.order_id = $1
+      ORDER BY oi.id ASC
+      `,
+      [order.id],
+    );
+
+    order.items = itemsRes.rows;
+
+    res.json({ success: true, data: order });
+  } catch (error) {
+    console.error("Get my order detail error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+};
+
+exports.getMySalesReport = async (req, res) =>
+  res.json({ success: true, data: {} });
+
+exports.getMyCommissionHistory = async (req, res) =>
+  res.json({ success: true, data: [] });
+
+exports.getMyWithdrawRequests = async (req, res) =>
+  res.json({ success: true, data: [] });
 
 // @desc    Get Franchise Dashboard Data
 // @route   GET /api/franchise/me/dashboard
@@ -405,24 +557,6 @@ exports.getFranchiseDashboardData = async (req, res) => {
   }
 };
 
-// Helper to safely run a query and return default on error
-const safeQuery = async (query, params = [], defaultValue = null) => {
-  try {
-    const result = await db.query(query, params);
-    return { success: true, data: result.rows };
-  } catch (error) {
-    console.error("Dashboard query error:", error.message);
-    return { success: false, error: error.message, data: defaultValue };
-  }
-};
-
-const generatePosOrderId = () => {
-  const now = new Date();
-  const dateStr = now.toISOString().slice(2, 8).replace(/-/g, "");
-  const randomNum = Math.floor(Math.random() * 10000);
-  return `POS-${dateStr}-${randomNum.toString().padStart(4, "0")}`;
-};
-
 exports.posPlaceOrder = async (req, res) => {
   const client = await db.connect();
   try {
@@ -450,12 +584,29 @@ exports.posPlaceOrder = async (req, res) => {
     }
 
     const customerRes = await client.query(
-      `SELECT id, username, full_name FROM users WHERE id = $1 AND is_active = TRUE`,
+      `SELECT id, username, full_name, email, kyc_status FROM users WHERE id = $1`,
       [customerIdInt],
     );
     if (customerRes.rows.length === 0) {
-      throw new Error("Customer not found or inactive");
+      throw new Error("Customer not found");
     }
+    if (!customerRes.rows[0]?.kyc_status) {
+      throw new Error(
+        "KYC not approved. Please complete KYC verification first.",
+      );
+    }
+    const customer = customerRes.rows[0];
+
+    const franchiseRes = await client.query(
+      `SELECT u.full_name, u.phone, u.email, fp.business_name
+       FROM users u
+       LEFT JOIN franchise_profiles fp ON fp.user_id = u.id
+       WHERE u.id = $1`,
+      [franchiseUserId],
+    );
+    const franchise = franchiseRes.rows[0] || {};
+    const franchiseStoreName =
+      franchise.business_name || franchise.full_name || "Franchise Store";
 
     await client.query(
       `INSERT INTO wallets (user_id, total_amount, pending_amount, left_count, right_count, paid_pairs, company_fund, withdrawable_amount)
@@ -519,15 +670,21 @@ exports.posPlaceOrder = async (req, res) => {
       const unitBV = parseFloat(productData.bv_point) || 0;
       const itemBV = unitBV * q;
 
+      // Check ONLY franchise inventory (no fallback to main warehouse)
       const invRes = await client.query(
         `SELECT quantity FROM distributor_inventory
-         WHERE distributor_id = $1 AND product_id = $2
-           AND (variant_id = $3 OR (variant_id IS NULL AND $3 IS NULL))`,
-        [franchiseUserId, product_id, variant_id || null],
+         WHERE product_id = $1
+           AND (variant_id = $2 OR (variant_id IS NULL AND $2 IS NULL))
+           AND distributor_id = $3
+         FOR UPDATE`,
+        [product_id, variant_id || null, franchiseUserId],
       );
       const availableQty = invRes.rows[0]?.quantity || 0;
+
       if (availableQty < q) {
-        throw new Error(`Insufficient stock for ${productData.product_name}. Available: ${availableQty}`);
+        throw new Error(
+          `Insufficient franchise stock for ${productData.product_name}. Available: ${availableQty}`,
+        );
       }
 
       validatedItems.push({
@@ -550,12 +707,19 @@ exports.posPlaceOrder = async (req, res) => {
       totalBV += itemBV;
     }
 
+    // Minimum order value rule — same as checkout
+    const MIN_ORDER_VALUE = 700;
+    if (subTotal < MIN_ORDER_VALUE) {
+      throw new Error(
+        `Minimum order value of ₹${MIN_ORDER_VALUE} required for purchase`,
+      );
+    }
+
     const taxAmount = Math.round(totalTax * 100) / 100;
     const manualDiscount = parseFloat(discount) || 0;
     const shippingCharges = parseFloat(shipping_charges) || 0;
 
-    // Coupon discount — validated and recorded here (same rules as checkout).
-    // Base = payable amount incl. tax, before any discount.
+    // Coupon discount — validated and recorded here
     let couponDiscount = 0;
     let appliedCouponCode = null;
     const payableBeforeDiscount = subTotal + taxAmount + shippingCharges;
@@ -633,29 +797,30 @@ exports.posPlaceOrder = async (req, res) => {
     const totalAmount = Math.max(0, payableBeforeDiscount - discountAmount);
 
     const orderRef = generatePosOrderId();
+    const orderStatus = payment_status === "paid" ? "delivered" : "pending";
 
     const orderInsert = await client.query(
       `INSERT INTO orders (order_id, user_id, distributor_id, franchise_id, sub_total,
         tax_amount, shipping_charges, total_amount, total_bv_points, shipping_address,
         payment_method, payment_status, paid_amount, order_status, order_for,
-        mlm_source_user_id, mlm_eligible, mlm_order_type, coupon_code)
-       VALUES ($1, NULL, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'franchise_pos', $13, TRUE, 'franchise_pos', $14)
+        mlm_source_user_id, mlm_eligible, mlm_order_type)
+       VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'franchise_pos', $14, TRUE, 'franchise_pos')
        RETURNING id, order_id`,
       [
         orderRef,
-        franchiseUserId,
-        subTotal,
-        taxAmount,
-        shippingCharges,
-        totalAmount,
-        totalBV,
-        shipping_address || null,
-        payment_method,
-        payment_status,
-        totalAmount,
-        payment_status === "paid" ? "confirmed" : "pending",
-        customerIdInt,
-        appliedCouponCode,
+        customerIdInt,   // $2 distributor_id = customer
+        franchiseUserId, // $3 franchise_id = franchise user
+        subTotal,        // $4
+        taxAmount,       // $5
+        shippingCharges, // $6
+        totalAmount,     // $7
+        totalBV,         // $8
+        shipping_address || null, // $9
+        payment_method,  // $10
+        payment_status,  // $11
+        totalAmount,     // $12 paid_amount
+        orderStatus,     // $13 order_status
+        customerIdInt,   // $14 mlm_source_user_id = customer
       ],
     );
     const dbOrderId = orderInsert.rows[0].id;
@@ -682,6 +847,7 @@ exports.posPlaceOrder = async (req, res) => {
         ],
       );
 
+      // Deduct ONLY from franchise inventory
       await client.query(
         `UPDATE distributor_inventory
          SET quantity = quantity - $1, updated_at = CURRENT_TIMESTAMP
@@ -691,54 +857,58 @@ exports.posPlaceOrder = async (req, res) => {
       );
     }
 
-    await SelfCommission(client, customerIdInt, {
-      amount: totalAmount,
-      order_id: orderRef,
-      orderDbId: dbOrderId,
-    });
-
+    // Upline commission goes to customer's (customerIdInt) parent chain, same as d_p_o
     await distributeParentChainCommission(client, {
       sourceUserId: customerIdInt,
       orderId: dbOrderId,
-      baseAmount: totalAmount,
+      baseAmount: subTotal,
       mlmOrderType: "franchise_pos",
     });
 
-    const rateRes = await client.query(
-      `SELECT commission_percent FROM franchise_commission_settings WHERE id = 1`,
-    );
-    const franchiseRate = Number(rateRes.rows[0]?.commission_percent || 0);
-    const franchiseCommission = Number((subTotal * franchiseRate / 100).toFixed(2));
-
-    if (franchiseCommission > 0) {
-      const planRes = await client.query(
-        `SELECT id FROM mlm_plan_settings WHERE is_active = TRUE ORDER BY effective_from DESC LIMIT 1`,
-      );
-      const planId = planRes.rows[0]?.id;
-
-      const txn = await client.query(
-        `INSERT INTO transactions (user_id, amount, type, category, source_user_id, order_id, status, remarks)
-         VALUES ($1, $2, 'credit', 'commission', $3, $4, 'pending', $5)
-         RETURNING id`,
-        [franchiseUserId, franchiseCommission, customerIdInt, dbOrderId, `Franchise commission (${franchiseRate}%) on POS order ${orderRef}`],
-      );
-
-      await client.query(
-        `INSERT INTO mlm_commission_events (
-          order_id, source_user_id, beneficiary_user_id, commission_type,
-          generation_level, base_amount, commission_percent, commission_amount,
-          plan_settings_id, status, mlm_order_type, is_self_commission
-        ) VALUES ($1, $2, $3, 'franchise_commission', 0, $4, $5, $6, $7, 'pending', 'franchise_pos', FALSE)`,
-        [dbOrderId, customerIdInt, franchiseUserId, subTotal, franchiseRate, franchiseCommission, planId],
-      );
-
-      await client.query(
-        `UPDATE wallets SET pending_amount = COALESCE(pending_amount, 0) + $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
-        [franchiseCommission, franchiseUserId],
-      );
-    }
+    await recordQualificationPurchase(client, {
+      buyerId: customerIdInt,
+      orderId: dbOrderId,
+    });
 
     await client.query("COMMIT");
+
+    // Order commit hone ke baad customer ko delivered mail bhejein (non-blocking)
+    if (orderStatus === "delivered" && customer?.email) {
+      try {
+        const emailItems = validatedItems.map((it, idx) => ({
+          s_no: idx + 1,
+          name: it.product_name,
+          quantity: it.qty,
+          price: it.unit_price,
+          taxRate: it.total_item_price
+            ? Number(((it.item_tax / it.total_item_price) * 100).toFixed(2))
+            : 0,
+          taxAmt: it.item_tax || 0,
+          hsn_code: it.hsn_code || "N/A",
+        }));
+
+        await sendFranchisePosOrderEmail(customer.email, {
+          order_id: orderRef,
+          sakhi_distributor_id: customer.username || customer.id,
+          transaction_date: new Date().toLocaleDateString("en-IN"),
+          transaction_description: `POS Order at ${franchiseStoreName} (${payment_method})`,
+          receipt_no: orderRef,
+          customer_name: customer.full_name || customer.username,
+          residential_address: shipping_address?.address || "In-Store Purchase",
+          shipping_address: shipping_address?.address
+            ? `${shipping_address.address}`
+            : `Store Pickup - ${franchiseStoreName}`,
+          shipping_contact_no: shipping_address?.phone || franchise.phone || "N/A",
+          email_address: customer.email,
+          shippingCharges,
+          items: emailItems,
+          store_name: franchiseStoreName,
+          store_phone: franchise.phone || "",
+        });
+      } catch (mailErr) {
+        console.error("POS Order delivered email failed:", mailErr.message);
+      }
+    }
 
     res.status(201).json({
       success: true,
@@ -757,9 +927,9 @@ exports.posPlaceOrder = async (req, res) => {
         total_amount: totalAmount,
         payment_method,
         payment_status,
-        order_status: payment_status === "paid" ? "confirmed" : "pending",
+        order_status: orderStatus,
         self_commission: 0,
-        franchise_commission: franchiseCommission,
+        franchise_commission: 0,
         items: validatedItems,
       },
     });

@@ -393,4 +393,65 @@ async function sendOrderStatusUpdateEmail(userEmail, orderData) {
   }
 }
 
-module.exports = { sendPlacedOrderEmail, sendOrderStatusUpdateEmail };
+// Franchise POS order delivered email (reuses existing compileOrderEmail & invoice table)
+async function sendFranchisePosOrderEmail(userEmail, orderData) {
+  const storeName = orderData.store_name || "Franchise Store";
+  const storePhone = orderData.store_phone || "";
+
+  const { subject, text, html } = compileOrderEmail(
+    {
+      ...orderData,
+      transaction_description:
+        orderData.transaction_description ||
+        `POS Store Purchase - ${storeName}`,
+      shipping_address:
+        orderData.shipping_address ||
+        `Picked up at ${storeName}${storePhone ? ` (${storePhone})` : ""}`,
+    },
+    "delivered", // ya aapke EmailTemplate.json me jo delivered status ki key hai
+  );
+
+  // Store details ka ek chhota badge email ke upar/neeche
+  const storeBannerHtml = `
+    <div style="margin: 16px 0; padding: 12px 16px; background-color: #f0f9ff; border-left: 4px solid #00A9E0; font-family: Arial, sans-serif; font-size: 13px; color: #0f172a;">
+      <strong>Purchased From:</strong> ${storeName}${storePhone ? `<br><strong>Store Contact:</strong> ${storePhone}` : ""}
+    </div>
+  `;
+
+  const finalSubject = `${subject} - ${storeName}`;
+  const finalText = `${text}\n\nPurchased From: ${storeName}${storePhone ? ` (${storePhone})` : ""}`;
+  const finalHtml = html.includes("</body>")
+    ? html.replace("</body>", `${storeBannerHtml}</body>`)
+    : `${storeBannerHtml}${html}`;
+
+  console.log(
+    `[EMAIL] Attempting to send franchise POS delivered email to ${userEmail} (order_id=${orderData.order_id}, store=${storeName})`,
+  );
+
+  try {
+    const info = await transporter.sendMail({
+      from: '"Feel Safe" <no-reply@feelsafeco.in>',
+      to: userEmail,
+      subject: finalSubject,
+      text: finalText,
+      html: finalHtml,
+    });
+    console.log(
+      `[EMAIL] SUCCESS - franchise POS email sent to ${userEmail}, messageId=${info.messageId}`,
+    );
+  } catch (emailErr) {
+    console.error(
+      `[EMAIL] FAILED to send franchise POS email to ${userEmail}: ${emailErr.message}`,
+      emailErr.stack,
+    );
+    throw emailErr;
+  }
+}
+
+module.exports = {
+  sendPlacedOrderEmail,
+  sendOrderStatusUpdateEmail,
+  sendFranchisePosOrderEmail,
+};
+
+module.exports = { sendPlacedOrderEmail, sendOrderStatusUpdateEmail, sendFranchisePosOrderEmail };
